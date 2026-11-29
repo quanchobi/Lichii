@@ -524,7 +524,17 @@ u64 BufferCacheRuntime::GetMaxStorageBufferRange() const {
 }
 
 void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept {
-    multi_range_buffers.TickFrame(scheduler);
+    const u64 tick = scheduler.CurrentTick();
+    const u64 completed_tick = master_semaphore.KnownGpuTick();
+    multi_range_buffers.TickFrame(scheduler, tick, completed_tick);
+    for (auto it = retired_sparse_sources.rbegin();
+         it != retired_sparse_sources.rend() && !it->tick; ++it) {
+        it->tick = tick;
+    }
+    while (!retired_sparse_sources.empty() &&
+           *retired_sparse_sources.front().tick <= completed_tick) {
+        retired_sparse_sources.pop_front();
+    }
     arena.TickFrame();
     if (upload_pool) {
         upload_pool->TickFrame();
@@ -534,6 +544,14 @@ void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noe
             it->ResetUsageTracking();
         }
     }
+}
+
+bool BufferCacheRuntime::RetireBufferIfSparseSource(Buffer& buffer) {
+    if (!multi_range_buffers.DropOwner(scheduler, buffer.Handle())) {
+        return false;
+    }
+    retired_sparse_sources.push_back({.buffer = std::move(buffer)});
+    return true;
 }
 
 bool BufferCacheRuntime::IsFree(u64 tick) {
@@ -620,16 +638,29 @@ bool BufferCacheRuntime::IsFreeNow(u64 tick) {
     return scheduler.IsFree(tick);
 }
 
-bool BufferCacheRuntime::CanReorderUpload(const Buffer& buffer,
+bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
                                           std::span<const VideoCommon::BufferCopy> copies) {
     if (Settings::values.disable_buffer_reorder) {
         return false;
     }
-    const bool can_use_upload_cmdbuf =
-        std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
-            return !buffer.IsRegionUsed(copy.dst_offset, copy.size);
-        });
-    return can_use_upload_cmdbuf;
+    bool reorder = std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
+        return !buffer.IsRegionUsed(copy.dst_offset, copy.size);
+    });
+    if (!reorder) {
+        // Only work whose submission has finished used the buffer: nothing in flight reads the
+        // regions, so the upload may still go to the upload command buffer and leave the render
+        // pass open. A use in the open command buffer carries its current tick, which is never
+        // finished.
+        const auto tick = arena.TickOf(buffer.LastUsageTick());
+        reorder = tick && IsFreeNow(*tick);
+    }
+    // Whichever buffer the upload goes to, stamp its regions: a later upload to them stays in
+    // order behind it, since the upload command buffer has no barrier between its copies and the
+    // open command buffer runs after it.
+    for (const VideoCommon::BufferCopy& copy : copies) {
+        buffer.MarkUsage(copy.dst_offset, copy.size);
+    }
+    return reorder;
 }
 
 void BufferCacheRuntime::CopyBuffer(VkBuffer dst_buffer, VkBuffer src_buffer,
